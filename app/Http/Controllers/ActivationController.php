@@ -106,15 +106,15 @@ class ActivationController extends Controller
         $validated = $request->validate([
             'license_key' => 'required|string|max:64',
             'device_id' => 'required|string|max:255',
-            'app_id' => 'nullable|numeric',
             'nonce' => 'nullable|string|max:128',
         ]);
 
+        // Matched by licence key only, exactly as before: live clients may send
+        // other fields (app_id included) that must not change the result.
         $subscription = Subscription::with([
             'licenses' => fn ($query) => $query->where('device_id', $validated['device_id']),
         ])
             ->where('license_key', $validated['license_key'])
-            ->when(! empty($validated['app_id']), fn ($q) => $q->where('application_id', $validated['app_id']))
             ->first();
 
         if (! $subscription) {

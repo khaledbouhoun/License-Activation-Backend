@@ -49,6 +49,15 @@ class CheckAndDeactivateTest extends TestCase
         $this->postJson('/api/check', ['license_key' => 'NOPE', 'device_id' => 'i'])->assertUnauthorized();
     }
 
+    public function test_check_ignores_extra_fields_sent_by_clients(): void
+    {
+        $subscription = Subscription::factory()->started()->create();
+        $this->deviceOn($subscription);
+
+        $this->postJson('/api/check', ['license_key' => $subscription->license_key, 'device_id' => 'device-1', 'app_id' => 999])
+            ->assertOk();
+    }
+
     public function test_deactivation_without_licence_key_is_refused(): void
     {
         $subscription = Subscription::factory()->started()->create();
