@@ -71,7 +71,7 @@ return [
 
     // config/app.php
 
-    'timezone' => 'Africa/Algiers',
+    'timezone' => 'UTC',
     /*
     |--------------------------------------------------------------------------
     | Application Locale Configuration

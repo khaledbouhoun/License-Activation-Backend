@@ -23,13 +23,18 @@ class ActivationController extends Controller
             'license_key' => 'required|string',
             'device_id' => 'required|string',
             'device_model' => 'nullable|string',
-        ]);
+            'app_id' => 'nullable|numeric',        
+            ]);
 
         try {
             return DB::transaction(function () use ($request, $validated) {
 
                 // 2. Find subscription with Eager Loading to save queries
-                $subscription = Subscription::where('license_key', $validated['license_key'])->first();
+                // استخدام المصفوفة في where لجعل الكود أنظف وأسهل في القراءة
+                $subscription = Subscription::where([
+                     ['license_key', '=', $validated['license_key']],
+                     ['application_id', '=', $validated['app_id']],
+                ])->first();
 
                 if (!$subscription) {
                     return response()->json(['error' => 'Invalid license key'], Response::HTTP_UNAUTHORIZED); // 401
@@ -96,28 +101,33 @@ class ActivationController extends Controller
     {
         $validated = $request->validate([
             'license_key' => 'required|string',
-            'device_id' => 'required|string',
+            'device_id'   => 'required|string',
         ]);
 
+        // استخدام eager loading للرخص (licenses) يحسن الأداء
         $subscription = Subscription::with([
             'licenses' => function ($query) use ($validated) {
                 $query->where('device_id', $validated['device_id']);
             }
         ])->where('license_key', $validated['license_key'])->first();
 
+        // 401: الرخصة غير موجودة أصلاً
         if (!$subscription) {
             return response()->json(['error' => 'Invalid license key'], Response::HTTP_UNAUTHORIZED);
         }
 
+        // 403: استدعاء دالة من الموديل للتحقق من الصلاحية (تنظيم أفضل)
         if (!$subscription->is_active || ($subscription->expiry_date && Carbon::parse($subscription->expiry_date)->isPast())) {
             return response()->json(['error' => 'Subscription expired or inactive'], Response::HTTP_FORBIDDEN);
         }
 
+        // التحقق مما إذا كان هذا الجهاز بالتحديد مسجلاً لهذه الرخصة
         $license = $subscription->licenses->first();
         if (!$license) {
             return response()->json(['error' => 'Device not registered for this license'], Response::HTTP_FORBIDDEN);
         }
 
+        // تحديث تاريخ آخر مزامنة (Last Sync) بصمت دون تغيير الـ Timestamps إذا أردت
         $license->update(['last_sync_date' => now()]);
 
         return response()->json([
