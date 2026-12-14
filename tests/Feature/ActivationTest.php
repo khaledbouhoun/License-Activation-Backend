@@ -155,20 +155,19 @@ class ActivationTest extends TestCase
         $this->getJson('/api/public-key')->assertNotFound();
     }
 
-    public function test_responses_are_signed_with_ed25519_when_configured(): void
+    public function test_responses_are_signed_when_configured(): void
     {
-        $secret = sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair());
-        config(['licensing.signing_key' => base64_encode($secret)]);
+        config(['licensing.signing_key' => base64_encode(\App\Services\LicenseSigner::generatePrivateKeyPem())]);
         $this->app->forgetInstance(\App\Services\LicenseSigner::class);
 
         $subscription = Subscription::factory()->create();
         $response = $this->activate($subscription, 'dev-9', ['nonce' => 'n-123'])->assertOk();
 
         $verification = $response->json('verification');
-        $publicKey = base64_decode($this->getJson('/api/public-key')->assertOk()->json('public_key'));
+        $publicKey = $this->getJson('/api/public-key')->assertOk()->json('public_key');
 
-        $this->assertSame('Ed25519', $verification['alg']);
-        $this->assertTrue(sodium_crypto_sign_verify_detached(base64_decode($verification['signature']), $verification['payload'], $publicKey));
+        $this->assertSame('ES256', $verification['alg']);
+        $this->assertSame(1, openssl_verify($verification['payload'], base64_decode($verification['signature']), $publicKey, OPENSSL_ALGO_SHA256));
 
         $payload = json_decode($verification['payload'], true);
         $this->assertSame($subscription->license_key, $payload['license_key']);
@@ -178,6 +177,6 @@ class ActivationTest extends TestCase
 
         // A tampered payload must not verify.
         $tampered = str_replace('"is_active":true', '"is_active":false', $verification['payload']);
-        $this->assertFalse(sodium_crypto_sign_verify_detached(base64_decode($verification['signature']), $tampered, $publicKey));
+        $this->assertSame(0, openssl_verify($tampered, base64_decode($verification['signature']), $publicKey, OPENSSL_ALGO_SHA256));
     }
 }

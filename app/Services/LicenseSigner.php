@@ -6,44 +6,78 @@ use App\Models\License;
 use App\Models\Subscription;
 
 /**
- * Signs licence validation results with Ed25519 so client apps can verify
- * that an "activated" or "valid" answer really came from this server.
+ * Signs licence validation results (ECDSA P-256 / SHA-256, "ES256") so
+ * client apps can verify that an "activated" or "valid" answer really came
+ * from this server and was not altered or replayed.
  *
- * The signed payload is sent as the exact JSON string that was signed, so
- * clients verify the bytes they received without re-encoding anything.
+ * OpenSSL is used because it is available in every PHP build on the
+ * server (the web PHP has no sodium extension). The signed payload is sent
+ * as the exact JSON string that was signed, so clients verify the bytes
+ * they received without re-encoding anything.
  */
 class LicenseSigner
 {
-    public const ALGORITHM = 'Ed25519';
+    public const ALGORITHM = 'ES256';
 
-    public function __construct(private readonly string $secretKey = '')
+    /** @var \OpenSSLAsymmetricKey|null */
+    private $privateKey = null;
+
+    public function __construct(string $privateKeyPem = '')
     {
+        if ($privateKeyPem !== '' && function_exists('openssl_pkey_get_private')) {
+            $key = @openssl_pkey_get_private($privateKeyPem);
+            $details = $key ? openssl_pkey_get_details($key) : false;
+
+            if ($details && ($details['type'] ?? null) === OPENSSL_KEYTYPE_EC && ($details['ec']['curve_name'] ?? null) === 'prime256v1') {
+                $this->privateKey = $key;
+            }
+        }
     }
 
+    /**
+     * LICENSE_SIGNING_KEY holds the PEM private key, base64 encoded so it fits on one .env line.
+     */
     public static function fromConfig(): self
     {
         $encoded = (string) config('licensing.signing_key', '');
-        $decoded = $encoded === '' ? '' : base64_decode($encoded, true);
+        $pem = $encoded === '' ? '' : base64_decode($encoded, true);
 
-        if ($decoded === false || strlen($decoded) !== SODIUM_CRYPTO_SIGN_SECRETKEYBYTES) {
-            $decoded = '';
+        return new self($pem === false ? '' : $pem);
+    }
+
+    public static function generatePrivateKeyPem(): string
+    {
+        $options = ['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1'];
+        $key = @openssl_pkey_new($options);
+
+        // Some PHP builds (Windows) ship without an openssl.cnf: use a minimal one.
+        if ($key === false) {
+            $config = tempnam(sys_get_temp_dir(), 'ossl');
+            file_put_contents($config, "[req]\ndistinguished_name = dn\n[dn]\n");
+            $options['config'] = $config;
+            $key = openssl_pkey_new($options);
         }
 
-        return new self($decoded);
+        if ($key === false || ! openssl_pkey_export($key, $pem, null, $options)) {
+            throw new \RuntimeException('OpenSSL could not create an EC P-256 key.');
+        }
+
+        if (isset($config)) {
+            @unlink($config);
+        }
+
+        return $pem;
     }
 
     public function enabled(): bool
     {
-        return $this->secretKey !== '';
+        return $this->privateKey !== null;
     }
 
+    /** Public key as PEM (SubjectPublicKeyInfo). */
     public function publicKey(): ?string
     {
-        if (! $this->enabled()) {
-            return null;
-        }
-
-        return base64_encode(sodium_crypto_sign_publickey_from_secretkey($this->secretKey));
+        return $this->enabled() ? openssl_pkey_get_details($this->privateKey)['key'] : null;
     }
 
     public function keyId(): ?string
@@ -75,11 +109,16 @@ class LicenseSigner
             'nonce' => $nonce,
         ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 
+        if (! openssl_sign($payload, $signature, $this->privateKey, OPENSSL_ALGO_SHA256)) {
+            return null;
+        }
+
         return [
             'alg' => self::ALGORITHM,
             'kid' => $this->keyId(),
             'payload' => $payload,
-            'signature' => base64_encode(sodium_crypto_sign_detached($payload, $this->secretKey)),
+            // DER-encoded ECDSA signature, base64.
+            'signature' => base64_encode($signature),
         ];
     }
 }

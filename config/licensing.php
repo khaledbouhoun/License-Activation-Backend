@@ -31,10 +31,10 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Response signing (Ed25519)
+    | Response signing (ECDSA P-256, ES256)
     |--------------------------------------------------------------------------
     |
-    | Base64 encoded libsodium Ed25519 secret key (64 bytes). Generate it with
+    | Base64 encoded PEM private key (EC prime256v1). Generate it with
     | `php artisan licensing:signing-key`. When empty, activation and check
     | responses are sent without a signature, exactly as before.
     |

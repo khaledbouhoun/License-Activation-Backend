@@ -6,14 +6,14 @@ use App\Services\LicenseSigner;
 use Illuminate\Console\Command;
 
 /**
- * Creates the Ed25519 key used to sign activation/check responses and
+ * Creates the ECDSA P-256 key used to sign activation/check responses and
  * writes it into .env as LICENSE_SIGNING_KEY. Only the public key is printed.
  */
 class GenerateSigningKey extends Command
 {
     protected $signature = 'licensing:signing-key {--force : Replace an existing key}';
 
-    protected $description = 'Generate the Ed25519 key that signs licence responses';
+    protected $description = 'Generate the ECDSA P-256 key that signs licence responses';
 
     public function handle(): int
     {
@@ -34,18 +34,20 @@ class GenerateSigningKey extends Command
             return self::FAILURE;
         }
 
-        $secret = base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()));
+        $pem = LicenseSigner::generatePrivateKeyPem();
+        $secret = base64_encode($pem);
         $line = 'LICENSE_SIGNING_KEY='.$secret;
 
         $contents = preg_match('/^LICENSE_SIGNING_KEY=.*$/m', $contents)
             ? preg_replace('/^LICENSE_SIGNING_KEY=.*$/m', $line, $contents)
-            : rtrim($contents, "\r\n").PHP_EOL.PHP_EOL.'# Ed25519 key that signs licence responses'.PHP_EOL.$line.PHP_EOL;
+            : rtrim($contents, "\r\n").PHP_EOL.PHP_EOL.'# ECDSA P-256 key (base64 PEM) that signs licence responses'.PHP_EOL.$line.PHP_EOL;
 
         file_put_contents($envPath, $contents);
 
-        $signer = new LicenseSigner(base64_decode($secret));
+        $signer = new LicenseSigner($pem);
         $this->info('Signing key written to .env (secret not shown).');
-        $this->line('Public key: '.$signer->publicKey());
+        $this->line('Public key (give this to the client apps):');
+        $this->line($signer->publicKey());
         $this->line('Key id:     '.$signer->keyId());
         $this->line('Run `php artisan config:cache` if the configuration is cached.');
 

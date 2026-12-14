@@ -16,7 +16,7 @@ use Symfony\Component\HttpFoundation\Response;
  *
  * Response bodies and status codes are kept identical to the previous
  * production version; the only addition is an optional "verification"
- * block (Ed25519 signature) when a signing key is configured.
+ * block (ECDSA P-256 signature) when a signing key is configured.
  */
 class ActivationController extends Controller
 {
