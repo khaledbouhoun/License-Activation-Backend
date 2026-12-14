@@ -30,7 +30,7 @@ class ApplicationController extends Controller
             return response()->json(['errors' => $validator->errors()], 422);
         }
 
-        $application = Application::create($request->all());
+        $application = Application::create($validator->validated());
 
         return response()->json([
             'message' => 'Application created successfully',
@@ -71,7 +71,7 @@ class ApplicationController extends Controller
             return response()->json(['errors' => $validator->errors()], 422);
         }
 
-        $application->update($request->all());
+        $application->update($validator->validated());
 
         return response()->json([
             'message' => 'Application updated successfully',

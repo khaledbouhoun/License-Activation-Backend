@@ -33,7 +33,7 @@ class ClientController extends Controller
             return response()->json(['errors' => $validator->errors()], 422);
         }
 
-        $client = Client::create($request->all());
+        $client = Client::create($validator->validated());
 
         return response()->json([
             'message' => 'Client created successfully',
@@ -77,7 +77,7 @@ class ClientController extends Controller
             return response()->json(['errors' => $validator->errors()], 422);
         }
 
-        $client->update($request->all());
+        $client->update($validator->validated());
 
         return response()->json([
             'message' => 'Client updated successfully',
