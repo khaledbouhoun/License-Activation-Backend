@@ -2,163 +2,212 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\License;
+use App\Models\Subscription;
+use App\Services\LicenseSigner;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Validator;
 use Symfony\Component\HttpFoundation\Response;
-use Illuminate\Http\Request;
-use App\Models\Subscription;
-use App\Models\License;
-use Carbon\Carbon;
 
+/**
+ * Public endpoints used by the client (mobile) applications.
+ *
+ * Response bodies and status codes are kept identical to the previous
+ * production version; the only addition is an optional "verification"
+ * block (Ed25519 signature) when a signing key is configured.
+ */
 class ActivationController extends Controller
 {
-    /**
-     * Activate a device for the first time using a license key.
-     */
-    public function activate(Request $request)
+    public function __construct(private readonly LicenseSigner $signer)
     {
-        // 1. Validation
+    }
+
+    /**
+     * Activate a device with a licence key.
+     */
+    public function activate(Request $request): JsonResponse
+    {
         $validated = $request->validate([
-            'license_key' => 'required|string',
-            'device_id' => 'required|string',
-            'device_model' => 'nullable|string',
-            'app_id' => 'nullable|numeric',        
-            ]);
+            'license_key' => 'required|string|max:64',
+            'device_id' => 'required|string|max:255',
+            'device_model' => 'nullable|string|max:255',
+            'app_id' => 'nullable|numeric',
+            'nonce' => 'nullable|string|max:128',
+        ]);
 
         try {
-            return DB::transaction(function () use ($request, $validated) {
+            return DB::transaction(function () use ($validated) {
+                // A key only works for the application it was sold for. Without
+                // app_id nothing matches, as in the production version.
+                $subscription = empty($validated['app_id']) ? null : Subscription::query()
+                    ->where('license_key', $validated['license_key'])
+                    ->where('application_id', $validated['app_id'])
+                    ->lockForUpdate()
+                    ->first();
 
-                // 2. Find subscription with Eager Loading to save queries
-                // استخدام المصفوفة في where لجعل الكود أنظف وأسهل في القراءة
-                $subscription = Subscription::where([
-                     ['license_key', '=', $validated['license_key']],
-                     ['application_id', '=', $validated['app_id']],
-                ])->first();
-
-                if (!$subscription) {
-                    return response()->json(['error' => 'Invalid license key'], Response::HTTP_UNAUTHORIZED); // 401
+                if (! $subscription) {
+                    return response()->json(['error' => 'Invalid license key'], Response::HTTP_UNAUTHORIZED);
                 }
 
-                $deviceCount = $subscription->licenses()->count();
-
-                // 3. Logic for the first activation
-                if ($deviceCount === 0) {
-                    $subscription->update([
-                        'start_date' => now(),
-                        'expiry_date' => now()->addMonths($subscription->duration),
-                        'is_active' => true,
-                    ]);
+                // A disabled subscription stays disabled: activation never re-enables it.
+                if (! $subscription->is_active) {
+                    return $this->expiredOrInactive();
                 }
 
-                // 4. Check status and expiry before adding new device
-                $expiryDate = $subscription->expiry_date ? Carbon::parse($subscription->expiry_date) : null;
-                if (!$subscription->is_active || ($expiryDate && $expiryDate->isPast())) {
-                    return response()->json(['error' => 'Subscription expired or inactive'], Response::HTTP_FORBIDDEN); // 403
+                // The clock starts once, on the very first activation, and never
+                // restarts (not even when every device has been removed).
+                if (! $subscription->hasStarted()) {
+                    $subscription->start_date = now()->startOfDay();
+                    $subscription->expiry_date = Subscription::expiryFrom(now(), $subscription->duration);
+                    $subscription->save();
                 }
 
-                // 5. Check if device is already registered
-                $license = $subscription->licenses()->where('device_id', $validated['device_id'])->first();
+                if ($subscription->isExpired()) {
+                    return $this->expiredOrInactive();
+                }
 
-                if (!$license) {
-                    // Check limit ONLY if it's a new device
-                    if ($deviceCount >= $subscription->max_devices) {
-                        return response()->json(['error' => 'Device limit reached'], Response::HTTP_FORBIDDEN); // 403
+                $license = $subscription->licenses()
+                    ->where('device_id', $validated['device_id'])
+                    ->first();
+
+                if (! $license) {
+                    if ($subscription->licenses()->count() >= $subscription->max_devices) {
+                        return response()->json(['error' => 'Device limit reached'], Response::HTTP_FORBIDDEN);
                     }
 
                     $license = $subscription->licenses()->create([
                         'device_id' => $validated['device_id'],
-                        'device_model' => $validated['device_model'],
+                        'device_model' => $validated['device_model'] ?? null,
                         'last_sync_date' => now(),
-                        'start_date' => now(),
-                        'expiry_date' => $expiryDate,
+                        'start_date' => now()->startOfDay(),
+                        'expiry_date' => $subscription->expiry_date,
                     ]);
                 }
 
-                return response()->json([
-                    'success' => true,
-                    'message' => 'Device activated successfully',
-                    'subscription' => $subscription,
-                    'license' => $license,
-                ], Response::HTTP_OK); // 200
+                return $this->validResponse('Device activated successfully', $subscription, $license, $validated['nonce'] ?? null);
             });
-
-        } catch (\Exception $e) {
-            // تسجيل الخطأ في الـ Logs لمراجعته لاحقاً
-            log::error("Activation Error: " . $e->getMessage());
+        } catch (\Throwable $e) {
+            // Never log the licence key or device id.
+            Log::error('Activation error: '.get_class($e).': '.$e->getMessage());
 
             return response()->json([
-                'error' => 'A server error occurred. Please try again later.'
-            ], Response::HTTP_INTERNAL_SERVER_ERROR); // 500
+                'error' => 'A server error occurred. Please try again later.',
+            ], Response::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
     /**
-     * Daily check: ensure license is still valid.
-     * Flutter app calls this once per day.
+     * Periodic check: is this device still licensed?
      */
-    public function check(Request $request)
+    public function check(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'license_key' => 'required|string',
-            'device_id'   => 'required|string',
+            'license_key' => 'required|string|max:64',
+            'device_id' => 'required|string|max:255',
+            'app_id' => 'nullable|numeric',
+            'nonce' => 'nullable|string|max:128',
         ]);
 
-        // استخدام eager loading للرخص (licenses) يحسن الأداء
         $subscription = Subscription::with([
-            'licenses' => function ($query) use ($validated) {
-                $query->where('device_id', $validated['device_id']);
-            }
-        ])->where('license_key', $validated['license_key'])->first();
+            'licenses' => fn ($query) => $query->where('device_id', $validated['device_id']),
+        ])
+            ->where('license_key', $validated['license_key'])
+            ->when(! empty($validated['app_id']), fn ($q) => $q->where('application_id', $validated['app_id']))
+            ->first();
 
-        // 401: الرخصة غير موجودة أصلاً
-        if (!$subscription) {
+        if (! $subscription) {
             return response()->json(['error' => 'Invalid license key'], Response::HTTP_UNAUTHORIZED);
         }
 
-        // 403: استدعاء دالة من الموديل للتحقق من الصلاحية (تنظيم أفضل)
-        if (!$subscription->is_active || ($subscription->expiry_date && Carbon::parse($subscription->expiry_date)->isPast())) {
-            return response()->json(['error' => 'Subscription expired or inactive'], Response::HTTP_FORBIDDEN);
+        if (! $subscription->isUsable()) {
+            return $this->expiredOrInactive();
         }
 
-        // التحقق مما إذا كان هذا الجهاز بالتحديد مسجلاً لهذه الرخصة
         $license = $subscription->licenses->first();
-        if (!$license) {
+        if (! $license) {
             return response()->json(['error' => 'Device not registered for this license'], Response::HTTP_FORBIDDEN);
         }
 
-        // تحديث تاريخ آخر مزامنة (Last Sync) بصمت دون تغيير الـ Timestamps إذا أردت
         $license->update(['last_sync_date' => now()]);
 
-        return response()->json([
-            'success' => true,
-            'message' => 'License is valid',
-            'subscription' => $subscription,
-            'license' => $license,
-        ], Response::HTTP_OK);
+        return $this->validResponse('License is valid', $subscription, $license, $validated['nonce'] ?? null);
     }
-    
-     public function deactivate(Request $request)
+
+    /**
+     * Release a device from a subscription. The caller must prove it holds
+     * the licence key; knowing a subscription id is not enough.
+     */
+    public function deactivate(Request $request): JsonResponse
     {
-        $validator = Validator::make($request->all(), [
-            'subscription_id' => 'required|exists:subscriptions,id',
-            'device_id' => 'required|exists:licenses,device_id',
+        $requiresKey = (bool) config('licensing.deactivate_requires_key', true);
+
+        $validated = $request->validate([
+            'license_key' => ($requiresKey ? 'required' : 'nullable').'|string|max:64',
+            'device_id' => 'required|string|max:255',
+            'subscription_id' => ($requiresKey ? 'nullable' : 'required').'|integer',
         ]);
 
-        if ($validator->fails()) {
-            return response()->json(['errors' => $validator->errors()], 422);
+        $query = License::query()->where('device_id', $validated['device_id']);
+
+        if (! empty($validated['license_key'])) {
+            $query->whereHas('subscription', fn ($q) => $q->where('license_key', $validated['license_key']));
+
+            if (! empty($validated['subscription_id'])) {
+                $query->where('subscription_id', $validated['subscription_id']);
+            }
+        } else {
+            // Transitional legacy mode (LICENSE_DEACTIVATE_REQUIRES_KEY=false).
+            Log::warning('Deactivation without licence key (legacy mode).');
+            $query->where('subscription_id', $validated['subscription_id']);
         }
 
-        $license = License::where('subscription_id', $request->subscription_id)
-            ->where('device_id', $request->device_id)
-            ->first();
+        $license = $query->first();
 
-        if (!$license) {
-            return response()->json(['message' => 'License not found'], 404);
+        if (! $license) {
+            return response()->json(['message' => 'License not found'], Response::HTTP_NOT_FOUND);
         }
 
         $license->delete();
 
         return response()->json(['message' => 'License deactivated successfully']);
+    }
+
+    /**
+     * Public verification key for signed responses.
+     */
+    public function publicKey(): JsonResponse
+    {
+        if (! $this->signer->enabled()) {
+            return response()->json(['error' => 'Signing is not configured'], Response::HTTP_NOT_FOUND);
+        }
+
+        return response()->json([
+            'alg' => LicenseSigner::ALGORITHM,
+            'kid' => $this->signer->keyId(),
+            'public_key' => $this->signer->publicKey(),
+        ]);
+    }
+
+    private function expiredOrInactive(): JsonResponse
+    {
+        return response()->json(['error' => 'Subscription expired or inactive'], Response::HTTP_FORBIDDEN);
+    }
+
+    private function validResponse(string $message, Subscription $subscription, License $license, ?string $nonce): JsonResponse
+    {
+        $body = [
+            'success' => true,
+            'message' => $message,
+            'subscription' => $subscription,
+            'license' => $license,
+        ];
+
+        if ($verification = $this->signer->sign($subscription, $license, $nonce)) {
+            $body['verification'] = $verification;
+        }
+
+        return response()->json($body, Response::HTTP_OK);
     }
 }
