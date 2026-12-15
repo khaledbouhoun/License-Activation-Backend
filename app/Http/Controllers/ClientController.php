@@ -96,6 +96,11 @@ class ClientController extends Controller
             return response()->json(['message' => 'Client not found'], 404);
         }
 
+        // A client's Cloudflare tunnels must be deleted first (they live in Cloudflare too).
+        if ($client->cloudflareTunnels()->exists()) {
+            return response()->json(['message' => 'Delete this client\'s Cloudflare tunnels first'], 409);
+        }
+
         $client->delete();
 
         return response()->json(['message' => 'Client deleted successfully']);

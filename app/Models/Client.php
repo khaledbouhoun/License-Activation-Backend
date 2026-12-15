@@ -20,4 +20,9 @@ class Client extends Model
     {
         return $this->hasMany(Subscription::class);
     }
+
+    public function cloudflareTunnels()
+    {
+        return $this->hasMany(CloudflareTunnel::class);
+    }
 }

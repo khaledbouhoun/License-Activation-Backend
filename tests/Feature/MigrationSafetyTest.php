@@ -68,7 +68,7 @@ class MigrationSafetyTest extends TestCase
         $this->assertSame(0, Artisan::call('migrate', ['--force' => true]));
         $this->assertSame(0, Artisan::call('migrate', ['--force' => true])); // idempotent
 
-        $this->assertSame(8, DB::table("migrations")->count());
+        $this->assertSame(9, DB::table("migrations")->count());
         $this->assertSame(1, DB::table('subscriptions')->count());
         $this->assertSame(1, DB::table('licenses')->count());
         $row = DB::table('subscriptions')->first();
